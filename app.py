@@ -1,177 +1,112 @@
+"""Streamlit entry point: streamlit run app.py."""
+import os
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
 import streamlit as st
 import yfinance as yf
-import pandas as pd
-import numpy as np
-import os
-import shelve
-from datetime import datetime
-from sklearn.ensemble import RandomForestClassifier
 
-st.set_page_config(page_title="Quant Dashboard", layout="wide")
+from ledger import read_trades, record_trade
+from pipeline import build_features, demo_history, fit_pipeline
+from signals import select_signal
 
-st.title("🚀 Quantamental Machine Learning Trading Dashboard")
-st.markdown("Predictive stock movement pipeline using Random Forest Classifier")
+st.set_page_config(page_title="Quanta ML", page_icon="📊", layout="wide")
+st.title("Quanta ML Trading Dashboard")
+st.caption("Next-session direction research and a local paper-position journal")
+ticker = st.sidebar.selectbox("Stock", ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS"])
+threshold = st.sidebar.slider("Signal threshold (%)", 51, 80, 55) / 100
+demo = st.sidebar.toggle("Offline demo (synthetic prices)", value=False)
+quantity = st.sidebar.number_input("Paper quantity", min_value=1, max_value=100000, value=1)
+st.sidebar.caption("Only completed daily bars are used. Model vote fractions are not calibrated success probabilities.")
+if st.sidebar.button("Refresh market data"):
+    st.cache_data.clear()
+    st.rerun()
 
-st.sidebar.header("Settings")
-ticker = st.sidebar.selectbox("Select Stock", ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS"])
-threshold = st.sidebar.slider("Confidence Threshold (%)", 50, 60, 52) / 100
 
-st.sidebar.write(f"Active Filter: Strategy trades only at >= {threshold*100:.1f}% confidence")
+@st.cache_data(ttl=900, show_spinner=False)
+def load_history(symbol):
+    history = yf.Ticker(symbol).history(period="5y", interval="1d", auto_adjust=True)
+    if history.empty:
+        raise ValueError("Yahoo Finance returned no prices. Retry later or use offline demo.")
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    dates = pd.DatetimeIndex(history.index)
+    if dates.tz is not None:
+        dates = dates.tz_convert("Asia/Kolkata")
+    if (now.hour, now.minute) < (15, 45):
+        history = history.loc[dates.date < now.date()]
+    if history.empty:
+        raise ValueError("No completed daily bars are available.")
+    return history
 
-@st.cache_data
-def prepare_data(symbol):
-    try:
-        stock = yf.Ticker(symbol)
-        df = stock.history(period="5y")
-        
-        if df.empty:
-            return pd.DataFrame()
-            
-        info = stock.info
-        bv = info.get('bookValue', 1)
-        eps = info.get('trailingEps', 1)
-        
-        df['Daily_P_B'] = df['Close'] / bv
-        df['Daily_P_E'] = df['Close'] / eps
-        df['MA_20'] = df['Close'].rolling(window=20).mean()
-        df['MA_50'] = df['Close'].rolling(window=50).mean()
-        df['MA_Ratio'] = df['MA_20'] / df['MA_50']
-        df['Daily_Return'] = df['Close'].pct_change()
-        
-        delta = df['Close'].diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-        rs = gain / loss
-        df['RSI'] = 100 - (100 / (1 + rs))
-        
-        df['Volume_MA_20'] = df['Volume'].rolling(window=20).mean()
-        df['Volume_Ratio'] = df['Volume'] / df['Volume_MA_20']
-        df['Lag_Return_1'] = df['Daily_Return'].shift(1)
-        df['Lag_Return_2'] = df['Daily_Return'].shift(2)
-        
-        df['Tomorrow_Close'] = df['Close'].shift(-1)
-        df['Target'] = (df['Tomorrow_Close'].values.flatten() > df['Close'].values.flatten()).astype(int)
-        df.dropna(inplace=True)
-        
-        df['Std_Dev_20'] = df['Close'].rolling(window=20).std()
-        df['Upper_Band'] = df['MA_20'] + (2 * df['Std_Dev_20'])
-        df['Lower_Band'] = df['MA_20'] - (2 * df['Std_Dev_20'])
-        df['BB_Position'] = (df['Close'] - df['Lower_Band']) / (df['Upper_Band'] - df['Lower_Band'])
-        df.dropna(inplace=True)
-        
-        return df
-    except:
-        return pd.DataFrame()
 
-data = prepare_data(ticker)
+@st.cache_data(ttl=900, show_spinner=False)
+def analyze(history):
+    data = build_features(history)
+    return data, fit_pipeline(data)
 
-if not data.empty:
-    live_price = data['Close'].iloc[-1]
 
-    features = ['MA_Ratio', 'Daily_Return', 'RSI', 'Daily_P_B', 'Daily_P_E', 'Volume_Ratio', 'Lag_Return_1', 'Lag_Return_2', 'BB_Position']
-    X = data[features]
-    y = data['Target']
+try:
+    with st.spinner("Preparing prices, indicators and chronological validation…"):
+        history = demo_history() if demo else load_history(ticker)
+        data, result = analyze(history)
+except Exception as exc:
+    st.error(f"Could not prepare the dashboard: {type(exc).__name__}: {exc}")
+    st.info("Use Refresh market data to retry. Offline demo exercises the dashboard without Yahoo access.")
+    st.stop()
 
-    model = RandomForestClassifier(n_estimators=200, min_samples_split=80, min_samples_leaf=25, class_weight='balanced', random_state=42)
-    model.fit(X.iloc[:-1], y.iloc[:-1])
+if demo:
+    st.warning("DEMO: synthetic prices and metrics. Paper ledger writes are disabled.")
+last = data.iloc[-1]
+price = float(last["Close"])
+bar_date = data.index[-1].date().isoformat()
+up_probability = result["up_probability"]
+signal, confidence = select_signal(up_probability, threshold)
+st.subheader(f"{ticker} · next session after {bar_date}")
+a, b, c = st.columns(3)
+a.metric("Signal", signal)
+b.metric("Model UP vote", f"{up_probability:.1%}")
+c.metric("Latest completed close", f"₹{price:,.2f}")
+st.caption(f"Price basis: split/dividend-adjusted daily close dated {bar_date}; this is not an executable live quote.")
+if not demo:
+    age = (datetime.now(ZoneInfo("Asia/Kolkata")).date() - data.index[-1].date()).days
+    if age > 4:
+        st.warning(f"The latest price is {age} calendar days old. Check the data source before using this signal.")
 
-    last_row = X.tail(1)
-    proba = model.predict_proba(last_row)
+st.subheader("Chronological holdout evaluation")
+a, b, c = st.columns(3)
+a.metric("Direction accuracy", f"{result['accuracy']:.1%}")
+b.metric("Training-majority baseline", f"{result['baseline_accuracy']:.1%}")
+c.metric("Unseen test sessions", result["test_rows"])
+st.caption(f"Held-out period: {result['test_start']} to {result['test_end']}. The final forecast is fitted on all known labels after evaluation. These are direction metrics, not strategy returns.")
+with st.expander("Indicators and model details"):
+    st.write("Random Forest: 200 trees, minimum leaf size 25, balanced class weights, fixed seed 42. First 80% trains the evaluation model; one boundary row is purged before the final 20% test period.")
+    st.dataframe(result["importance"], use_container_width=True)
+    st.dataframe(data.tail(10), use_container_width=True)
 
-    st.subheader(f"🔮 Next Session Signal: {ticker}")
-    up_prob = proba[0][1]
-
-    if up_prob >= threshold:
-        signal = "BUY"
-        conf = up_prob
-    elif up_prob <= (1 - threshold):
-        signal = "SHORT"
-        conf = (1 - up_prob)
+st.subheader("Paper-position journal")
+st.caption("Stored in SQLite on this host. Cloud restarts/redeployments may erase local files; download backups or configure QUANTA_LEDGER_PATH on a persistent volume. Older shelve files are left untouched.")
+db_path = Path(os.environ.get("QUANTA_LEDGER_PATH", str(Path(__file__).parent / "data" / "paper_trades.sqlite3")))
+try:
+    if st.button("Log this paper position", disabled=demo or signal == "NO TRADE"):
+        added = record_trade(db_path, ticker, bar_date, signal, confidence, price, quantity)
+        st.success("Paper position recorded." if added else "A position for this stock and price date is already recorded.")
+    trades = pd.DataFrame(read_trades(db_path))
+    if trades.empty:
+        st.info("No paper positions recorded yet.")
     else:
-        signal = "NO TRADE"
-        conf = up_prob
+        st.download_button("Download all positions (CSV)", trades.to_csv(index=False), "quanta-paper-trades.csv", "text/csv")
+        selected = trades.loc[trades["ticker"] == ticker].copy()
+        if not selected.empty and not demo:
+            direction = selected["signal"].map({"BUY": 1, "SHORT": -1})
+            selected["unrealized_pnl_rupees"] = (price - selected["entry_price"]) * direction * selected["quantity"]
+            st.metric("Open paper P&L at latest close", f"₹{selected['unrealized_pnl_rupees'].sum():,.2f}")
+        st.dataframe(selected, use_container_width=True)
+        st.caption("All positions remain open. P&L excludes fees, slippage and execution constraints; adjusted prices may change after corporate actions.")
+except (OSError, sqlite3.Error) as exc:
+    st.error(f"The journal is unavailable: {exc}. Check the configured storage path and write permissions.")
 
-    col1, col2 = st.columns(2)
-    with col1:
-        if signal == "BUY":
-            st.success("### SYSTEM SIGNAL: 🚀 LONG POSITION")
-            st.metric(label="Confidence", value=f"{conf*100:.2f}%")
-        elif signal == "SHORT":
-            st.error("### SYSTEM SIGNAL: 📉 SHORT POSITION")
-            st.metric(label="Confidence", value=f"{conf*100:.2f}%")
-        else:
-            st.warning("### SYSTEM SIGNAL: 💤 NO TRADE")
-            st.metric(label="UP Probability", value=f"{conf*100:.2f}%")
-
-    with col2:
-        st.metric(label=f"Current Price ({ticker})", value=f"₹{live_price:.2f}")
-
-    st.subheader("📋 Permanent Live Trading Ledger")
-
-    # Real Permanent Storage Connection
-    db_file = "permanent_trading_db"
-    
-    # Read existing database
-    with shelve.open(db_file) as db:
-        if "trades" not in db:
-            db["trades"] = [
-                {"Timestamp": "2026-06-15 15:30:00", "Ticker": "RELIANCE.NS", "Signal": "BUY", "Confidence": "54.20%", "Current_Price": 2450.0}
-            ]
-        stored_trades = db["trades"]
-
-    logs_df = pd.DataFrame(stored_trades)
-    ticker_logs = logs_df[logs_df['Ticker'] == ticker].copy()
-
-    if not ticker_logs.empty:
-        def get_pnl(row):
-            try:
-                p_entry = float(row['Current_Price'])
-                if row['Signal'] == 'BUY':
-                    return live_price - p_entry
-                elif row['Signal'] == 'SHORT':
-                    return p_entry - live_price
-                return 0.0
-            except:
-                return 0.0
-                
-        ticker_logs['Live_P&L'] = ticker_logs.apply(get_pnl, axis=1)
-        total_pnl = ticker_logs['Live_P&L'].sum()
-        
-        pnl_col, history_col = st.columns([1, 3])
-        with pnl_col:
-            if total_pnl > 0:
-                st.metric(label="🟢 Strategy P&L", value=f"+₹{total_pnl:.2f}")
-            elif total_pnl < 0:
-                st.metric(label="🔴 Strategy P&L", value=f"-₹{abs(total_pnl):.2f}")
-            else:
-                st.metric(label="⚪ Strategy P&L", value=f"₹{total_pnl:.2f}")
-        
-        with history_col:
-            st.write("### Persistent Records")
-            st.dataframe(ticker_logs, width='stretch')
-    else:
-        st.info(f"No permanent records stored for {ticker} yet.")
-
-    if st.button("📝 Log Today's Position"):
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        new_trade = {
-            "Timestamp": now,
-            "Ticker": ticker,
-            "Signal": signal,
-            "Confidence": f"{conf*100:.2f}%",
-            "Current_Price": round(live_price, 2)
-        }
-        
-        # Write directly and permanently to disk database
-        with shelve.open(db_file) as db:
-            current_list = db["trades"]
-            current_list.append(new_trade)
-            db["trades"] = current_list
-            
-        st.toast("Position logged permanently on Cloud Storage!", icon="✅")
-        st.rerun()
-
-    st.subheader(f"📊 Recent Price Action ({ticker})")
-    st.line_chart(data['Close'].tail(100))
-else:
-    st.warning("Yahoo Finance API synchronizing. Please refresh or check back in a moment.")
+st.subheader("Recent completed closes")
+st.line_chart(data["Close"].tail(100))
